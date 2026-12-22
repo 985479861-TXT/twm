@@ -1,7 +1,9 @@
-# twm
-**twm is a minimalist, retro, Xorg/xcb, not vibecoded, tiling wm.**
-
+# twm 
 <sub>*twm stands for txt's wm btw*<sub>
+
+---
+
+**twm is a minimalist, retro, Xorg/xcb, not vibecoded, tiling wm.**
   
 twm is single handedly made by me (12 at the time, btw) to act as a minimalist alternative for the i3wm. It has almost all the features of a normal wm and more yet to come. It stays free of bloat with less than 3,000 lines of code. 
 It still has many features such as:
