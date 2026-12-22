@@ -1,5 +1,6 @@
 <p align="left">
-  <img src="https://github.com/985479861-TXT/twm/img/logo.png" width="128px" 
+  <img src="https://github.com/985479861-TXT/twm/blob/main/img/logo.png"
+    width="128px" 
     alt="TWM">
 </p>
 
@@ -25,7 +26,8 @@ It is fast since it uses **XCB** instead of **Xlib** to provide the best perform
 **More features are still coming.**
 
 <p align="left">
-  <img src="https://github.com/985479861-TXT/twm/img/flex.png" width="500px" alt="Screenshot">
+  <img src="https://github.com/985479861-TXT/twm/blob/main/img/flex.png"
+    width="500px" alt="Screenshot">
 </p>
 
 ---
