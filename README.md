@@ -1,3 +1,8 @@
+<p align="left">
+  <img src="https://github.com/985479861-TXT/twm/img/logo.png" width="128px" 
+    alt="TWM">
+</p>
+
 # twm 
 <sub>*twm stands for txt's wm btw*<sub>
 
@@ -18,6 +23,10 @@ It still has many features such as:
 The wm is quiet new and still has replaced my daily driver (i3wm). It is still only a base with many lacking features. 
 It is fast since it uses **XCB** instead of **Xlib** to provide the best performance. 
 **More features are still coming.**
+
+<p align="left">
+  <img src="https://github.com/985479861-TXT/twm/img/flex.png" width="500px" alt="Screenshot">
+</p>
 
 ---
 
