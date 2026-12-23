@@ -74,6 +74,14 @@ enum { // window split type*
   SPLIT_V
 };
 
+enum { // WM protocols for icccm and ewmh support
+  WMProtocols, 
+  WMDelete, 
+  WMState,
+  WMTakeFocus, 
+  WMLast 
+};
+
 enum { // arg type for conf
   ARG_NONE,
   ARG_INT,
@@ -191,6 +199,8 @@ static volatile sig_atomic_t running = 1;
 static xcb_cursor_t cursor[CurLast]; //default cursor
 static xcb_key_symbols_t *syms = NULL;
 
+static xcb_atom_t wmatom[WMLast];
+
 static int randr_base = 0;
 
 //------------------------------------
@@ -239,6 +249,7 @@ static void cleanupmon(Monitor *mon);
 static void update_ewmh_desktop(void);
 static void clean_cursor(void);
 static void g_keys(void);
+static void setclientstate(Client *c, long state);
 static void updatenumlockmask(void);
 static void update_struts(xcb_window_t win);
 static Client *wintoclient(xcb_window_t w);
@@ -270,6 +281,17 @@ static void resizesplit(const Arg *arg);
 static bool is_in_dir(int dir, int cur_cx, int cur_cy, int cand_cx, int cand_cy);
 static void focusdir(const Arg *arg);
 static void warp_pointer(Client *c);
+static xcb_atom_t getatom(const char *name);
+static bool sendevent(xcb_window_t w, xcb_atom_t proto,
+           int mask, long d0, long d1, long d2, long d3, long d4);
+static void setclientstate(Client *c, long state);
+static void updatesizehints(Client *c);
+static void updatewmhints(Client *c);
+static void updatetitle(Client *c);
+static void seturgent(Client *c, bool urg);
+static void unmapnotify(xcb_generic_event_t *ev);
+static void propertynotify(xcb_generic_event_t *ev);
+static void applysizehints(Client *c, int *x, int *y, int *w, int *h);
 static void unfocus(Client *c);
 static bool should_float(xcb_window_t w);
 static void configrequest(xcb_generic_event_t *ev);
@@ -280,7 +302,6 @@ static void togglefullscreen(const Arg *arg);
 static void clientmessage(xcb_generic_event_t *ev);
 static Client *find_neighbour_in_dir(Client *cur, int dir);
 static void swapdir(const Arg *arg);
-static void run_autostart(void);
 static void quit(const Arg *arg);
 static void movemouse(const Arg *arg);
 static void resizemouse(const Arg *arg);
@@ -401,8 +422,6 @@ void setup(void) {
 
   g_keys();
   xcb_flush(conn);
-
-  run_autostart();
 }
 
 // sets default config if file doesnt exist
@@ -540,14 +559,21 @@ static void free_keys(void) {
 // special data for bars
 static void update_client_list(void) {
   xcb_window_t wins[256];
+  xcb_window_t stack[256];
+
   uint32_t count = 0;
+  uint32_t scount = 0;
 
   for (Monitor *m = mons; m; m = m->next) {
     for (Client *c = m->clients; c && count < 256; c = c->next) {
       wins[count++] = c->win;
     }
+    for (Client *c = m->stack; c && scount < 256; c = c->snext) {
+      stack[scount++] = c->win;
+    }
   }
   xcb_ewmh_set_client_list(&ewmh, screen, count, wins);
+  xcb_ewmh_set_client_list_stacking(&ewmh, screen, scount, stack);
 }
 
 
@@ -784,6 +810,207 @@ bind_from_map(uint16_t mod, xcb_keysym_t sym, const char *action, const char *ar
   return false;
 }
 
+// finds a specific atom by name
+xcb_atom_t getatom(const char *name) {
+  xcb_intern_atom_reply_t *r = 
+    xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 0, strlen(name), name), NULL);
+  
+  xcb_atom_t result = r ? r->atom : XCB_ATOM_NONE;
+
+  return result;
+}
+
+// sends an event to a window
+bool sendevent(xcb_window_t w, xcb_atom_t proto, int mask, 
+               long d0, long d1, long d2, long d3, long d4) {
+
+  int n;
+  xcb_atom_t *protocols;
+  bool exists = false;
+  xcb_icccm_get_wm_protocols_reply_t reply;
+
+  if (proto == wmatom[WMTakeFocus] || proto == wmatom[WMDelete]) {
+    if (xcb_icccm_get_wm_protocols_reply(conn, 
+      xcb_icccm_get_wm_protocols(conn, w, wmatom[WMProtocols]), &reply, NULL)) {
+      protocols = reply.atoms;
+      n = reply.atoms_len;
+      while (!exists && n--) exists = protocols[n] == proto;
+
+      xcb_icccm_get_wm_protocols_reply_wipe(&reply);
+    } 
+  }
+  else {
+    exists = true;
+  }
+
+  if (exists) {
+    xcb_client_message_event_t ev = {
+      .response_type = XCB_CLIENT_MESSAGE,
+      .format = 32,
+      .window = w,
+      .type = (proto == wmatom[WMTakeFocus] || proto == wmatom[WMDelete]) ?
+                wmatom[WMProtocols] : proto,
+      .data.data32 = { 
+        (uint32_t)d0, (uint32_t)d1, (uint32_t)d2, (uint32_t)d3, (uint32_t)d4 
+      }
+    };
+    xcb_send_event(conn, 0, w, mask, (char *)&ev);
+    xcb_flush(conn);
+  }
+  return exists;
+}
+
+// sets the client state
+void setclientstate(Client *c, long state) {
+  uint32_t data[] = { (uint32_t)state, XCB_NONE };
+  xcb_change_property(conn, XCB_PROP_MODE_REPLACE, c->win,
+                     wmatom[WMState], wmatom[WMState], 32, 2, data);
+}
+
+// updates according to size hints
+void updatesizehints(Client *c) {
+  xcb_size_hints_t hints;
+  if (!xcb_icccm_get_wm_normal_hints_reply(conn, 
+      xcb_icccm_get_wm_normal_hints(conn, c->win), &hints, NULL)) return;
+
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) {
+    c->basew = hints.base_width;
+    c->baseh = hints.base_height;
+  } else if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
+    c->basew = hints.min_width;
+    c->baseh = hints.min_height;
+  } else {
+    c->basew = c->baseh = 0;
+  }
+
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_RESIZE_INC) {
+    c->incw = hints.width_inc;
+    c->inch = hints.height_inc;
+  } else {
+    c->incw = c->inch = 0;
+  }
+
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) {
+    c->maxw = hints.max_width;
+    c->maxh = hints.max_height;
+  } else {
+    c->maxw = c->maxh = 0;
+  }
+
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) {
+    c->minw = hints.min_width;
+    c->minh = hints.min_height;
+  } else if (hints.flags & XCB_ICCCM_SIZE_HINT_BASE_SIZE) {
+    c->minw = hints.base_width;
+    c->minh = hints.base_height;
+  } else {
+    c->minw = c->minh = 0;
+  }
+
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_ASPECT) {
+    c->mina = (float)hints.min_aspect_den / hints.min_aspect_num;
+    c->maxa = (float)hints.max_aspect_num / hints.max_aspect_den;
+  } else {
+    c->maxa = c->mina = 0.0;
+  }
+
+  c->isfixed = (c->maxw && c->maxh && c->maxw == c->minw && c->maxh == c->minh);
+  if (c->isfixed) c->isfloating = true;
+}
+
+// applies the size accoriding to the hints
+void applysizehints(Client *c, int *x, int *y, int *w, int *h) {
+  (void)x;
+  (void)y;
+
+  bool baseismin = (c->basew == c->minw && c->baseh == c->minh);
+  if (!baseismin) {
+    *w -= c->basew;
+    *h -= c->baseh;
+  }
+  if (c->mina > 0 && c->maxa > 0) {
+    if (c->maxa < (float)*w / *h)
+      *w = *h * c->maxa + 0.5;
+    else if (c->mina < (float)*h / *w)
+      *h = *w * c->mina + 0.5;
+  }
+  if (baseismin) {
+    *w -= c->basew;
+    *h -= c->baseh;
+  }
+  if (c->incw) *w -= *w % c->incw;
+  if (c->inch) *h -= *h % c->inch;
+
+  *w = MAX(*w + c->basew, c->minw);
+  *h = MAX(*h + c->baseh, c->minh);
+  if (c->maxw) *w = MIN(*w, c->maxw);
+  if (c->maxh) *h = MIN(*h, c->maxh);
+}
+
+// sets the mode of a window to urgent
+void seturgent(Client *c, bool urg) {
+  c->isurgent = urg;
+  xcb_icccm_wm_hints_t wmh;
+  if (xcb_icccm_get_wm_hints_reply(conn, xcb_icccm_get_wm_hints(conn, c->win), 
+      &wmh, NULL)) {
+    if (urg)
+      wmh.flags |= XCB_ICCCM_WM_HINT_X_URGENCY;
+    else
+      wmh.flags &= ~XCB_ICCCM_WM_HINT_X_URGENCY;
+    xcb_icccm_set_wm_hints(conn, c->win, &wmh);
+  }
+
+  if (urg) {
+    xcb_ewmh_set_wm_state(&ewmh, c->win, 1, &ewmh._NET_WM_STATE_DEMANDS_ATTENTION);
+  } else if (!c->isfullscreen) {
+    xcb_ewmh_set_wm_state(&ewmh, c->win, 0, NULL);
+  }
+}
+
+// updates wm hints
+static void updatewmhints(Client *c) {
+  xcb_icccm_wm_hints_t wmh;
+  if (!xcb_icccm_get_wm_hints_reply(conn,
+      xcb_icccm_get_wm_hints(conn, c->win), &wmh, NULL)) {
+    return;
+  }
+
+  if (c == selmon->sel && (wmh.flags & XCB_ICCCM_WM_HINT_X_URGENCY)) {
+    wmh.flags &= ~XCB_ICCCM_WM_HINT_X_URGENCY;
+    xcb_icccm_set_wm_hints(conn, c->win, &wmh);
+  } else {
+    c->isurgent = (wmh.flags & XCB_ICCCM_WM_HINT_X_URGENCY) ? true : false;
+  }
+
+  if (wmh.flags & XCB_ICCCM_WM_HINT_INPUT)
+    c->neverfocus = !wmh.input;
+  else
+    c->neverfocus = false;
+}
+
+// updates the title (not needed for wm, only for icccm and ewmh)
+static void updatetitle(Client *c) {
+  xcb_ewmh_get_utf8_strings_reply_t ewmh_name;
+  if (xcb_ewmh_get_wm_name_reply(&ewmh,
+      xcb_ewmh_get_wm_name(&ewmh, c->win), &ewmh_name, NULL)) {
+    size_t len = MIN(sizeof(c->name) - 1, ewmh_name.strings_len);
+    memcpy(c->name, ewmh_name.strings, len);
+    c->name[len] = '\0';
+    xcb_ewmh_get_utf8_strings_reply_wipe(&ewmh_name);
+    return;
+  }
+
+  xcb_icccm_get_text_property_reply_t icccm_name;
+  if (xcb_icccm_get_wm_name_reply(conn,
+      xcb_icccm_get_wm_name(conn, c->win), &icccm_name, NULL)) {
+    size_t len = MIN(sizeof(c->name) - 1, icccm_name.name_len);
+    memcpy(c->name, icccm_name.name, len);
+    c->name[len] = '\0';
+    xcb_icccm_get_text_property_reply_wipe(&icccm_name);
+  }
+}
+
+
 // moves the cursor with the window focus
 void movemouse(const Arg *arg) {
   (void)arg;
@@ -963,16 +1190,6 @@ void swapdir(const Arg *arg) {
   warp_pointer(cur);
 }
 
-// TODO: fix the hard coded "~/.config/twm/autostart.sh", (char *)NULL);
-void run_autostart(void) {
-  if (fork() == 0) {
-    if (conn) close(xcb_get_file_descriptor(conn));
-    setsid();
-    execl("/bin/sh", "sh", "-c", "~/.config/twm/autostart.sh", (char *)NULL);
-    exit(EXIT_FAILURE);
-  }
-}
-
 // gracefully quits the wm
 void quit(const Arg *arg) {
   (void)arg;
@@ -981,43 +1198,8 @@ void quit(const Arg *arg) {
 
 // gracefully deletes an app window
 bool send_wm_delete(xcb_window_t w) {
-  xcb_icccm_get_wm_protocols_reply_t proto;
-  if (!xcb_icccm_get_wm_protocols_reply(conn, xcb_icccm_get_wm_protocols(
-        conn, w, ewmh.WM_PROTOCOLS), &proto, NULL)) return false;
-
-  xcb_intern_atom_reply_t *del_r = 
-      xcb_intern_atom_reply(conn, xcb_intern_atom(conn, 0, 16, "WM_DELETE_WINDOW"), NULL);
-  
-  if (!del_r) {
-    xcb_icccm_get_wm_protocols_reply_wipe(&proto);
-    return false;
-  }
-
-  xcb_atom_t wm_delete = del_r->atom;
-  free(del_r);
-
-  bool supported = false;
-  for (uint32_t i = 0; i < proto.atoms_len; i++) {
-    if (proto.atoms[i] == wm_delete) {
-      supported = true;
-      break;
-    }
-  }
-  
-  xcb_icccm_get_wm_protocols_reply_wipe(&proto);
-  if (!supported) return false;
-
-  xcb_client_message_event_t ev = {
-    .response_type = XCB_CLIENT_MESSAGE,
-    .format = 32,
-    .window = w,
-    .type = ewmh.WM_PROTOCOLS,
-    .data.data32 = { wm_delete, XCB_CURRENT_TIME }
-  };
-
-  xcb_send_event(conn, 0, w, XCB_EVENT_MASK_NO_EVENT, (char *)&ev);
-  xcb_flush(conn);
-  return true;
+  return sendevent(w, wmatom[WMDelete], XCB_EVENT_MASK_NO_EVENT, wmatom[WMDelete],
+                   XCB_CURRENT_TIME, 0, 0, 0);
 }
 
 // fullscreen support
@@ -1082,6 +1264,89 @@ void clientmessage(xcb_generic_event_t *ev) {
       bool fs = (e->data.data32[0] == 1 || (e->data.data32[0] == 2 && !c->isfullscreen));
       setfullscreen(c, fs);
     }
+    else if (e->data.data32[1] == ewmh._NET_WM_STATE_DEMANDS_ATTENTION ||
+               e->data.data32[2] == ewmh._NET_WM_STATE_DEMANDS_ATTENTION) {
+      bool urg = (e->data.data32[0] == 1 ||
+                 (e->data.data32[0] == 2 && !c->isurgent));
+      if (c != selmon->sel) seturgent(c, urg);
+    }
+  } else if (e->type == ewmh._NET_ACTIVE_WINDOW) {
+    if (c != selmon->sel && !c->isurgent) {
+      if (c->mon != selmon) {
+        unfocus(selmon->sel);
+        selmon = c->mon;
+      }
+      if (!ISVISIBLE(c)) {
+        Arg a = { .ui = c->tags };
+        view(&a);
+      }
+      focus(c);
+      arrange(selmon);
+    }
+  } else if (e->type == ewmh._NET_CLOSE_WINDOW) {
+    send_wm_delete(c->win);
+  } else if (e->type == ewmh._NET_WM_DESKTOP) {
+    uint32_t desktop = e->data.data32[0];
+    if (desktop < LENGTH(tags)) {
+      if (!c->isfloating) remove_node(c->mon, c);
+      c->tags = 1 << desktop;
+      xcb_ewmh_set_wm_desktop(&ewmh, c->win, desktop);
+      if (!c->isfloating) {
+        uint32_t old = c->mon->curtag;
+        c->mon->curtag = desktop + 1;
+        insert_node(c->mon, c);
+        c->mon->curtag = old;
+      }
+      focus(NULL);
+      arrange(c->mon);
+    }
+  } else if (e->type == ewmh._NET_WM_MOVERESIZE) {
+    if (c != selmon->sel) focus(c);
+    uint32_t dir = e->data.data32[2];
+    if (dir == XCB_EWMH_WM_MOVERESIZE_MOVE)
+      movemouse(NULL);
+    else if (dir <= XCB_EWMH_WM_MOVERESIZE_SIZE_TOPLEFT)
+      resizemouse(NULL);
+  } else if (e->type == ewmh._NET_MOVERESIZE_WINDOW) {
+    if (!c->isfloating) togglefloating(NULL);
+    int x = (e->data.data32[0] & (1 << 8))  ? (int)e->data.data32[1] : c->x;
+    int y = (e->data.data32[0] & (1 << 9))  ? (int)e->data.data32[2] : c->y;
+    int w = (e->data.data32[0] & (1 << 10)) ? (int)e->data.data32[3] : c->w;
+    int h = (e->data.data32[0] & (1 << 11)) ? (int)e->data.data32[4] : c->h;
+    resize(c, x, y, w, h);
+  }
+}
+
+void unmapnotify(xcb_generic_event_t *ev) {
+  xcb_unmap_notify_event_t *e = (xcb_unmap_notify_event_t *)ev;
+  Client *c = wintoclient(e->window);
+  if (c) {
+    if (e->response_type & 0x80)
+      setclientstate(c, XCB_ICCCM_WM_STATE_WITHDRAWN);
+    else
+      unmanage(c, false);
+  }
+}
+
+void propertynotify(xcb_generic_event_t *ev) {
+  xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
+  if (e->state == XCB_PROPERTY_DELETE) return;
+
+  if (isdock(e->window) &&
+      (e->atom == ewmh._NET_WM_STRUT || e->atom == ewmh._NET_WM_STRUT_PARTIAL)) {
+    update_struts(e->window);
+    return;
+  }
+
+  Client *c = wintoclient(e->window);
+  if (!c) return;
+
+  if (e->atom == XCB_ATOM_WM_HINTS) {
+    updatewmhints(c);
+  } else if (e->atom == XCB_ATOM_WM_NORMAL_HINTS) {
+    updatesizehints(c);
+  } else if (e->atom == XCB_ATOM_WM_NAME || e->atom == ewmh._NET_WM_NAME) {
+    updatetitle(c);
   }
 }
 
@@ -1252,12 +1517,23 @@ void manage(xcb_window_t w, xcb_get_window_attributes_reply_t *wa) {
   c->tags = c->mon->tagset[c->mon->seltags];
   c->bw = borderpx;
   c->isfloating = should_float(w);
- 
+
+  updatetitle(c);
+  updatesizehints(c);
+  updatewmhints(c); 
   apply_rules(c);
+
+  for (uint32_t i = 0; i < LENGTH(tags); i++) {
+    if (c->tags & (1 << i)) {
+      xcb_ewmh_set_wm_desktop(&ewmh, c->win, i);
+      break;
+    }
+  }
 
   uint32_t mask = XCB_EVENT_MASK_ENTER_WINDOW |
                   XCB_EVENT_MASK_FOCUS_CHANGE |
-                  XCB_EVENT_MASK_PROPERTY_CHANGE;
+                  XCB_EVENT_MASK_PROPERTY_CHANGE |
+                  XCB_EVENT_MASK_STRUCTURE_NOTIFY;
   
   uint32_t border_col = normbordercolor;
 
@@ -1292,7 +1568,21 @@ void manage(xcb_window_t w, xcb_get_window_attributes_reply_t *wa) {
     insert_node(c->mon, c);
   }
   
+  setclientstate(c, XCB_ICCCM_WM_STATE_NORMAL);
   xcb_map_window(conn, w);
+
+  xcb_ewmh_get_atoms_reply_t state;
+  if (xcb_ewmh_get_wm_state_reply(&ewmh,
+      xcb_ewmh_get_wm_state(&ewmh, w), &state, NULL)) {
+    for (uint32_t i = 0; i < state.atoms_len; i++) {
+      if (state.atoms[i] == ewmh._NET_WM_STATE_FULLSCREEN) {
+        setfullscreen(c, true);
+        break;
+      }
+    }
+    xcb_ewmh_get_atoms_reply_wipe(&state);
+  }
+
   arrange(c->mon);
   focus(c);
   
@@ -1303,25 +1593,29 @@ void manage(xcb_window_t w, xcb_get_window_attributes_reply_t *wa) {
 
 // un does manage
 void unmanage(Client *c, bool destroyed) {
-  (void) destroyed;
-
   Monitor *m = c->mon;
 
   if (!c->isfloating) remove_node(m, c);
-  
   detach(c);
   detachstack(c);
+
+  if (!destroyed) {
+    uint32_t bw = (uint32_t)c->oldbw;
+    xcb_configure_window(conn, c->win, XCB_CONFIG_WINDOW_BORDER_WIDTH, &bw);
+    setclientstate(c, XCB_ICCCM_WM_STATE_WITHDRAWN);
+  }
+
   free(c);
   focus(NULL);
   arrange(m);
-  
   update_client_list();
-
   xcb_flush(conn);
 }
 
 // resizes a window
 void resize(Client *c, int x, int y, int w, int h) {
+  if (c->isfloating && !c->isfullscreen) applysizehints(c, &x, &y, &w, &h);
+
   c->x = x;
   c->y = y;
   c->w = w;
@@ -1468,18 +1762,18 @@ void resizesplit(const Arg *arg) {
 void arrange(Monitor *m) {
   for (Client *c = m->stack; c; c = c->snext) {
     if (ISVISIBLE(c)) {
+      setclientstate(c, XCB_ICCCM_WM_STATE_NORMAL);
       uint32_t pos[] = { (uint32_t)c->x, (uint32_t)c->y };
       xcb_configure_window(conn, c->win, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, pos);
-    }
-    else {
+    } else {
+      setclientstate(c, XCB_ICCCM_WM_STATE_ICONIC);
       uint32_t off[] = { (uint32_t)(c->w * -2), (uint32_t)c->y };
       xcb_configure_window(conn, c->win, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, off);
     }
   }
   arrange_tree(m->trees[m->curtag], m->wx, m->wy, m->ww, m->wh);
-
   xcb_flush(conn);
-} 
+}
 
 // handles focus
 void focus(Client *c) {
@@ -1489,20 +1783,29 @@ void focus(Client *c) {
   if (selmon->sel && selmon->sel != c) {
     uint32_t norm_col = normbordercolor;
     xcb_change_window_attributes(conn, selmon->sel->win, XCB_CW_BORDER_PIXEL, &norm_col);
-  }  
+  }
   if (c) {
+    if (c->isurgent) seturgent(c, false);
     detachstack(c);
     attachstack(c);
     uint32_t sel_col = selbordercolor;
     xcb_change_window_attributes(conn, c->win, XCB_CW_BORDER_PIXEL, &sel_col);
-    xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, c->win, XCB_CURRENT_TIME);
-    xcb_ewmh_set_active_window(&ewmh, screen, c->win);
+
+    if (!c->neverfocus) {
+      xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, c->win, XCB_CURRENT_TIME);
+      xcb_ewmh_set_active_window(&ewmh, screen, c->win);
+    }
+    sendevent(c->win, wmatom[WMTakeFocus], XCB_EVENT_MASK_NO_EVENT,
+              wmatom[WMTakeFocus], XCB_CURRENT_TIME, 0, 0, 0);
+  
   }
   else {
     xcb_set_input_focus(conn, XCB_INPUT_FOCUS_POINTER_ROOT, root, XCB_CURRENT_TIME);
     xcb_ewmh_set_active_window(&ewmh, screen, XCB_NONE);
   }
+
   selmon->sel = c;  
+  update_client_list();
   xcb_flush(conn);
 }
 
@@ -1638,13 +1941,15 @@ void run(void) {
   xcb_generic_event_t *ev;
   while (running && (ev = xcb_wait_for_event(conn))) {
     switch (ev->response_type &  ~0x80) {
-      case XCB_MAP_REQUEST: maprequest(ev); break;
-      case XCB_DESTROY_NOTIFY: destroynotify(ev); break;
-      case XCB_ENTER_NOTIFY: enternotify(ev); break;
-      case XCB_KEY_PRESS: keypress(ev); break;
+      case XCB_MAP_REQUEST:       maprequest(ev); break;
+      case XCB_UNMAP_NOTIFY:      unmapnotify(ev); break;
+      case XCB_DESTROY_NOTIFY:    destroynotify(ev); break;
+      case XCB_ENTER_NOTIFY:      enternotify(ev); break;
+      case XCB_KEY_PRESS:         keypress(ev); break;
       case XCB_CONFIGURE_REQUEST: configrequest(ev); break;
-      case XCB_CLIENT_MESSAGE: clientmessage(ev); break;
-      case XCB_BUTTON_PRESS: buttonpress(ev); break;
+      case XCB_CLIENT_MESSAGE:    clientmessage(ev); break;
+      case XCB_BUTTON_PRESS:      buttonpress(ev); break;
+      case XCB_PROPERTY_NOTIFY:   propertynotify(ev); break;
 
       case XCB_MAPPING_NOTIFY: {
         xcb_mapping_notify_event_t *me = (xcb_mapping_notify_event_t *)ev;
@@ -1667,15 +1972,18 @@ void tag(const Arg *arg) {
   if (!selmon->sel || !(arg->ui & TAGMASK)) return;
 
   Client *c = selmon->sel;
-  remove_node(selmon, c);
+   if (!c->isfloating) remove_node(selmon, c);
 
   c->tags = arg->ui & TAGMASK;
 
   uint32_t old_tag = selmon->curtag;
   for (uint32_t i = 0; i < LENGTH(tags); i++) {
     if (c->tags & (1 << i)) {
-      selmon->curtag = i +1;
-      insert_node(selmon, c);
+      xcb_ewmh_set_wm_desktop(&ewmh, c->win, i);
+      if (!c->isfloating) {
+        selmon->curtag = i +1;
+        insert_node(selmon, c);
+      }
       break;
     }
   }
@@ -1765,8 +2073,41 @@ Monitor *wintomon(xcb_window_t w) {
 
 // ewmh setup
 void s_ewmh(void) {
+  wmatom[WMProtocols] = getatom("WM_PROTOCOLS");
+  wmatom[WMDelete]    = getatom("WM_DELETE_WINDOW");
+  wmatom[WMState]     = getatom("WM_STATE");
+  wmatom[WMTakeFocus] = getatom("WM_TAKE_FOCUS");
+
   xcb_intern_atom_cookie_t *cookies = xcb_ewmh_init_atoms(conn, &ewmh);
   xcb_ewmh_init_atoms_replies(&ewmh, cookies, NULL);
+
+  xcb_atom_t supported[] = {
+    ewmh._NET_SUPPORTED,
+    ewmh._NET_SUPPORTING_WM_CHECK,
+    ewmh._NET_WM_NAME,
+    ewmh._NET_ACTIVE_WINDOW,
+    ewmh._NET_CLIENT_LIST,
+    ewmh._NET_CLIENT_LIST_STACKING,
+    ewmh._NET_NUMBER_OF_DESKTOPS,
+    ewmh._NET_CURRENT_DESKTOP,
+    ewmh._NET_DESKTOP_NAMES,
+    ewmh._NET_DESKTOP_VIEWPORT,
+    ewmh._NET_WM_DESKTOP,
+    ewmh._NET_WM_STATE,
+    ewmh._NET_WM_STATE_FULLSCREEN,
+    ewmh._NET_WM_STATE_DEMANDS_ATTENTION,
+    ewmh._NET_WM_WINDOW_TYPE,
+    ewmh._NET_WM_WINDOW_TYPE_DOCK,
+    ewmh._NET_WM_WINDOW_TYPE_DIALOG,
+    ewmh._NET_WM_WINDOW_TYPE_UTILITY,
+    ewmh._NET_WM_WINDOW_TYPE_SPLASH,
+    ewmh._NET_WM_STRUT,
+    ewmh._NET_WM_STRUT_PARTIAL,
+    ewmh._NET_CLOSE_WINDOW,
+    ewmh._NET_MOVERESIZE_WINDOW,
+    ewmh._NET_WM_MOVERESIZE,
+  };
+  xcb_ewmh_set_supported(&ewmh, screen, LENGTH(supported), supported);
 
   wm_check_win = xcb_generate_id(conn);
   xcb_create_window(conn, XCB_COPY_FROM_PARENT, wm_check_win, root, 
@@ -1775,10 +2116,24 @@ void s_ewmh(void) {
 
   xcb_ewmh_set_supporting_wm_check(&ewmh, root, wm_check_win);
   xcb_ewmh_set_supporting_wm_check(&ewmh, wm_check_win, wm_check_win);
-  xcb_ewmh_set_wm_name(&ewmh, wm_check_win, 3, WM_NAME);
+  xcb_ewmh_set_wm_name(&ewmh, wm_check_win, strlen(WM_NAME), WM_NAME);
 
   xcb_ewmh_set_number_of_desktops(&ewmh, screen, LENGTH(tags));
   xcb_ewmh_set_current_desktop(&ewmh, screen, 0);
+
+  char names_buf[256];
+  size_t pos = 0;
+  for (size_t i = 0; i < LENGTH(tags) && pos < sizeof(names_buf); i++) {
+    size_t len = strlen(tags[i].name) + 1;
+    if (pos + len <= sizeof(names_buf)) {
+      memcpy(names_buf + pos, tags[i].name, len);
+      pos += len;
+    }
+  }
+  xcb_ewmh_set_desktop_names(&ewmh, screen, pos, names_buf);
+
+  xcb_ewmh_coordinates_t viewport[] = { { 0, 0 } };
+  xcb_ewmh_set_desktop_viewport(&ewmh, screen, 1, viewport);  
 }
 
 // cursor setup
@@ -1888,16 +2243,61 @@ void updatebarpos(Monitor *m) {
   m->wy = m->my;
   m->ww = m->mw;
   m->wh = m->mh;
+
+  xcb_query_tree_reply_t *tree =
+    xcb_query_tree_reply(conn, xcb_query_tree(conn, root), NULL);
+  if (!tree) return;
+
+  int len = xcb_query_tree_children_length(tree);
+  xcb_window_t *wins = xcb_query_tree_children(tree);
+
+  for (int i = 0; i < len; i++) {
+    if (!isdock(wins[i])) continue;
+
+    xcb_ewmh_wm_strut_partial_t strut;
+    if (!xcb_ewmh_get_wm_strut_partial_reply(&ewmh,
+        xcb_ewmh_get_wm_strut_partial(&ewmh, wins[i]), &strut, NULL)) {
+      continue;
+    }
+
+    // Check if dock belongs to this monitor
+    xcb_get_geometry_reply_t *g =
+      xcb_get_geometry_reply(conn, xcb_get_geometry(conn, wins[i]), NULL);
+    if (!g) continue;
+
+    bool on_mon = (g->x >= m->mx && g->x < m->mx + m->mw &&
+                   g->y >= m->my && g->y < m->my + m->mh);
+    free(g);
+    if (!on_mon) continue;
+
+    if (strut.top > 0) {
+      int top = (int)strut.top - m->my;
+      if (top > 0) { m->wy += top; m->wh -= top; }
+    }
+    if (strut.bottom > 0) {
+      int bot = (int)strut.bottom - (sh - (m->my + m->mh));
+      if (bot > 0) { m->wh -= bot; }
+    }
+    if (strut.left > 0) {
+      int left = (int)strut.left - m->mx;
+      if (left > 0) { m->wx += left; m->ww -= left; }
+    }
+    if (strut.right > 0) {
+      int right = (int)strut.right - (sw - (m->mx + m->mw));
+      if (right > 0) { m->ww -= right; }
+    }
+  }
+  free(tree);
 }
 
 // updates struts for ewmh support
 void update_struts(xcb_window_t win) {
-  xcb_ewmh_wm_strut_partial_t strut;
-  if (xcb_ewmh_get_wm_strut_partial_reply(&ewmh, xcb_ewmh_get_wm_strut_partial(&ewmh, win),
-                                          &strut, NULL)) {
-    selmon->wy = selmon->my + strut.top;
-    selmon->wh = selmon->mh - strut.top - strut.bottom;
-    arrange(selmon);
+  uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+  xcb_change_window_attributes(conn, win, XCB_CW_EVENT_MASK, &mask);
+
+  for (Monitor *m = mons; m; m = m->next) {
+    updatebarpos(m);
+    arrange(m);
   }
 }
 
