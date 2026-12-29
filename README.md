@@ -35,7 +35,9 @@ It is fast since it uses **XCB** instead of **Xlib** to provide the best perform
 ## How to switch to it
 
 ### 0. Clone the repo 
-figure it out, I know.
+```console
+git clone http://github.com/985479861-TXT/twm.git
+```
 
 ### 1. Install the following dependencies
 ```console
@@ -95,6 +97,8 @@ exec polybar &
 
 > By default it uses `alacritty` (Super+Enter) and `rofi` (Super+d)
 > All of it needs default font files; which are `ttf-dejavu`
+> Use picom for animations
+> Make a file in 
 > twm doesn't have a built in back-ground system, so you should install `feh` or just vibe with the default black like me.
 
 ---

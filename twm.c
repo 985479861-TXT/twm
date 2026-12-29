@@ -104,6 +104,7 @@ struct Client {
   Client *snext;
   Monitor *mon;
   xcb_window_t win;
+  bool isscratchpad;
 };
 
 struct Node { // a window in arrangement
@@ -251,6 +252,11 @@ static void clean_cursor(void);
 static void g_keys(void);
 static void setclientstate(Client *c, long state);
 static void updatenumlockmask(void);
+static void monocle(Monitor *m);
+static void togglemonocle(const Arg *arg);
+static void viewprev(const Arg *arg);
+static void scratchpad_move(const Arg *arg);
+static void scratchpad_toggle(const Arg *arg);
 static void update_struts(xcb_window_t win);
 static Client *wintoclient(xcb_window_t w);
 static Monitor *wintomon(xcb_window_t w);
@@ -326,11 +332,14 @@ static uint32_t normbordercolor  = 0x444444; //grey
 static uint32_t selbordercolor   = 0x005577; //ligth blue
 static float mfact               = 0.55;     //master window tile factor
 static int nmaster               = 1;
+static char cursor_theme[128] = "";
+static int cursor_size = 24;
 static bool first_boot = true;
 static uint16_t gappx = 0; // gap between wins
 
 static Layout layouts[] = {
   { "[]=", NULL },
+  { "[M]", monocle },
 };
 
 static Tag tags[] = { // workspace names
@@ -369,6 +378,11 @@ static const ActionMap action_map[] = { // all commands for conf
   { "view",            view,             ARG_UINT,  0 },
   { "tag",             tag,              ARG_UINT,  0 },
   { "resize_split",    resizesplit,      ARG_FLOAT, 0 },
+  { "monocle",           togglemonocle,     ARG_NONE,  0 },
+  { "view_prev",         viewprev,          ARG_NONE,  0 },
+  { "scratchpad_move",   scratchpad_move,   ARG_NONE,  0 },
+  { "scratchpad_toggle", scratchpad_toggle, ARG_NONE,  0 },
+
 };
 
 
@@ -401,6 +415,8 @@ void setup(void) {
   syms = xcb_key_symbols_alloc(conn);
 
   updategeom();
+  
+  load_config();
 
   const xcb_query_extension_reply_t *ext = xcb_get_extension_data(conn, &xcb_randr_id);
   if (ext && ext->present) randr_base = ext->first_event;
@@ -417,8 +433,6 @@ void setup(void) {
                     XCB_EVENT_MASK_POINTER_MOTION;
 
   xcb_change_window_attributes(conn, root, XCB_CW_EVENT_MASK, &mask);
-
-  load_config();
 
   g_keys();
   xcb_flush(conn);
@@ -445,12 +459,16 @@ static void default_config(const char *path) {
     "set border_normal 0x444444\n\n"
     "# Core keybindings\n"
     "bindsym Mod4+Return exec alacritty\n"
-    "bindsym Mod4+d exec dmenu_run\n"
+    "bindsym Mod4+d exec rofi -show drun\n"
     "bindsym Mod4+Shift+q kill\n"
     "bindsym Mod4+Shift+c reload\n"
     "bindsym Mod4+Shift+e quit\n\n"
     "# Window management\n"
     "bindsym Mod4+f fullscreen\n"
+    "bindsym Mod4+Shift+m monocle\n"
+    "bindsym Mod4+p view_prev\n"
+    "bindsym Mod4+s scratchpad_move\n"
+    "bindsym Mod4+Shift+d scratchpad_toggle\n"
     "bindsym Mod4+Shift+space floating_toggle\n"
     "bindsym Mod4+h split_h\n"
     "bindsym Mod4+v split_v\n\n"
@@ -627,6 +645,11 @@ static void load_config(void) {
       else if (strcmp(key, "border_normal") ==0) normbordercolor = strtoul(val, NULL, 16);
       else if (strcmp(key, "gap") == 0) gappx = atoi(val);
       else if (strcmp(key, "border_focus") ==0) selbordercolor = strtoul(val, NULL, 16);
+      else if (strcmp(key, "cursor_size") ==0) cursor_size = atoi(val);
+      else if (strcmp(key, "cursor_theme") ==0) {
+        strncpy(cursor_theme, val, sizeof(cursor_theme) - 1);
+        cursor_theme[sizeof(cursor_theme) - 1] = '\0';
+      }
     }
 
     //bindsym keyword: sets keybind
@@ -705,6 +728,29 @@ static void reload_config(const Arg *arg) {
     arrange(m);
   }
   notify("normal", WM_NAME, "Config reload");
+}
+
+void monocle(Monitor *m) {
+  for (Client *c = m->clients; c; c = c->next) {
+    if (!ISVISIBLE(c) || c->isfloating) continue;
+    int gw = m->ww - (2 * c->bw) - (2 * gappx);
+    int gh = m->wh - (2 * c->bw) - (2 * gappx);
+    resize(c, m->wx + gappx, m->wy + gappx, MAX(50, gw), MAX(50, gh));
+  }
+  if (m->sel && ISVISIBLE(m->sel) && !m->sel->isfloating) {
+    uint32_t top = XCB_STACK_MODE_ABOVE;
+    xcb_configure_window(conn, m->sel->win, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+  }
+}
+
+void togglemonocle(const Arg *arg) {
+  (void)arg;
+  selmon->sellt ^= 1;
+  selmon->lt[selmon->sellt] = (selmon->lt[selmon->sellt ^ 1] == &layouts[0]) ?
+                              &layouts[1] : &layouts[0];
+  selmon->lts[selmon->curtag] = selmon->lt[selmon->sellt];
+  strncpy(selmon->ltsymbol, selmon->lt[selmon->sellt]->symbol, sizeof(selmon->ltsymbol));
+  arrange(selmon);
 }
 
 //------------------------------------
@@ -1771,7 +1817,13 @@ void arrange(Monitor *m) {
       xcb_configure_window(conn, c->win, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, off);
     }
   }
-  arrange_tree(m->trees[m->curtag], m->wx, m->wy, m->ww, m->wh);
+  if (m->lt[m->sellt]->arrange) {
+    m->lt[m->sellt]->arrange(m);
+  }
+  else {
+    arrange_tree(m->trees[m->curtag], m->wx, m->wy, m->ww, m->wh);
+  }
+
   xcb_flush(conn);
 }
 
@@ -1789,6 +1841,12 @@ void focus(Client *c) {
     detachstack(c);
     attachstack(c);
     uint32_t sel_col = selbordercolor;
+  
+    if (selmon->lt[selmon->sellt]->arrange == monocle && !c->isfloating) {
+      uint32_t top = XCB_STACK_MODE_ABOVE;
+      xcb_configure_window(conn, c->win, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+    }
+  
     xcb_change_window_attributes(conn, c->win, XCB_CW_BORDER_PIXEL, &sel_col);
 
     if (!c->neverfocus) {
@@ -1807,6 +1865,15 @@ void focus(Client *c) {
   selmon->sel = c;  
   update_client_list();
   xcb_flush(conn);
+}
+
+void viewprev(const Arg *arg) {
+  (void)arg;
+  if (selmon->prevtag < 1 || selmon->prevtag > LENGTH(tags)) return;
+  Arg a = {
+    .ui = 1 << (selmon->prevtag - 1)
+  };
+  view(&a);
 }
 
 // launches a app window
@@ -1843,6 +1910,7 @@ void view(const Arg *arg) {
 
   update_ewmh_desktop();
   focus(NULL);
+  selmon->lt[selmon->sellt] = selmon->lts[selmon->curtag];
   arrange(selmon);
 }
 
@@ -1936,6 +2004,63 @@ void keypress(xcb_generic_event_t *ev) {
   }
 }
 
+void scratchpad_move(const Arg *arg) {
+  (void)arg;
+  Client *c = selmon->sel;
+  if (!c || c->isfullscreen) return;
+  
+  if (!c->isfloating) {
+    remove_node(selmon, c);
+    c->isfloating = true;
+  }
+
+  c->isscratchpad = true;
+  c->tags = 0;
+
+  focus(NULL);
+  arrange(selmon);
+}
+
+void scratchpad_toggle(const Arg *arg) {
+  (void)arg;
+  Client *found = NULL;
+  
+  for (Monitor *m = mons; m && !found; m = m->next) {
+    for (Client *c = m->clients; c; c= c->next) {
+      if (c->isscratchpad) {
+        found = c;
+        break;
+      }
+    }
+  }
+  if (!found) return;
+
+  if (found->mon != selmon) {
+    detach(found);
+    detachstack(found);
+    found->mon = selmon;
+    attach(found);
+    attachstack(found);
+  }
+
+  if (ISVISIBLE(found)) {
+    found->tags = 0;
+    focus(NULL);
+    arrange(selmon);
+  }
+  else {
+    found->tags = selmon->tagset[selmon->seltags];
+    int w = selmon->ww * 0.65;
+    int h = selmon->wh * 0.65;
+    resize(found, selmon->wx + (selmon->ww - w) / 2,
+           selmon->wy + (selmon->wh - h) / 2, w, h);
+    uint32_t top = XCB_STACK_MODE_ABOVE;
+    xcb_configure_window(conn, found->win, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+    arrange(selmon);
+    focus(found);
+  }
+}
+
 // the main run loop
 void run(void) {
   xcb_generic_event_t *ev;
@@ -1973,6 +2098,8 @@ void tag(const Arg *arg) {
 
   Client *c = selmon->sel;
    if (!c->isfloating) remove_node(selmon, c);
+
+  c->isscratchpad = false;
 
   c->tags = arg->ui & TAGMASK;
 
@@ -2138,23 +2265,32 @@ void s_ewmh(void) {
 
 // cursor setup
 void s_cursor(void) {
-  xcb_font_t font = xcb_generate_id(conn);
-  xcb_open_font(conn, font, 6, "cursor");
+  if (cursor_theme[0] != '\0') {
+    setenv("XCURSOR_THEME", cursor_theme, 1);
+  }
+  if (cursor_size > 0) {
+    char size_str[16];
+    snprintf(size_str, sizeof(size_str), "%d", cursor_size);
+    setenv("XCURSOR_SIZE", size_str, 1);
+  }
 
-  uint16_t glyphs[CurLast] = {
-    [CurNormal] = 68,
-    [CurResize] = 120,
-    [CurMove] = 52
+  xcb_cursor_context_t *ctx;
+  if (xcb_cursor_context_new(conn, xscreen, &ctx) < 0) {
+    die("FATAL: cursor could not load");
+  }
+
+  const char *names[CurLast] = {
+    [CurNormal] = "left_ptr",
+    [CurResize] = "sizing",
+    [CurMove] = "grabbing"
   };
 
   for (int i = 0; i < CurLast; i++) {
-    cursor[i] = xcb_generate_id(conn);
-    xcb_create_glyph_cursor(conn, cursor[i], font, font, glyphs[i], glyphs[i] + 1,
-                            0, 0, 0, 
-                            65535, 65535, 65535);
+    if (cursor[i]) xcb_free_cursor(conn, cursor[i]);
+    cursor[i] = xcb_cursor_load_cursor(ctx, names[i]);
   }
   
-  xcb_close_font(conn, font);
+  xcb_cursor_context_free(ctx);
   xcb_change_window_attributes(conn, root, XCB_CW_CURSOR, &cursor[CurNormal]);
   xcb_flush(conn);
 }
@@ -2163,6 +2299,7 @@ void s_cursor(void) {
 void clean_cursor(void) {
   for (int i = 0; i < CurLast; i++) {
     xcb_free_cursor(conn, cursor[i]);
+    cursor[i] = XCB_NONE;
   }
 }
 
