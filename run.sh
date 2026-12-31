@@ -4,8 +4,8 @@ set -e
 
 CC="${CC:-cc}"
 PREFIX="${PREFIX:-/usr/local}"
-BIN="twm"
-SRC="twm.c"
+BIN="txwm"
+SRC="txwm.c"
 
 LIBS="xcb xcb-keysyms xcb-icccm xcb-ewmh xcb-util xcb-randr xcb-cursor x11"
 
@@ -40,7 +40,7 @@ case "$1" in
         rm -f "$BIN"
         ;;
     config)
-        echo "config file at ~/.config/twm/config. VIM? (y/n)"
+        echo "config file at ~/.config/txwm/config. VIM? (y/n)"
         read x
         case "$x" in
             [Yy]*) vim ~/.config/twm/config 
