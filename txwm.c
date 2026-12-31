@@ -446,14 +446,14 @@ static void default_config(const char *path) {
 
   snprintf(dir, sizeof(dir), "%s/.config", home);
   mkdir(dir, 0755);
-  snprintf(dir, sizeof(dir), "%s/.config/twm", home);
+  snprintf(dir, sizeof(dir), "%s/.config/txwm", home);
   mkdir(dir, 0755);
 
   FILE *fp = fopen(path, "w");
   if (!fp) die("FATAL: fp failed @default_config\n");
 
   fputs(
-    "# twm default configuration\n\n"
+    "# txwm default configuration\n\n"
     "set border_width 2\n"
     "set border_focus 0x005577\n"
     "set border_normal 0x444444\n\n"
@@ -496,7 +496,7 @@ static void default_config(const char *path) {
   );
 
   fclose(fp);
-  notify("normal", WM_NAME, "Created default config inside .config/twm");
+  notify("normal", WM_NAME, "Created default config inside .config/txwm");
 }
 
 
@@ -609,7 +609,7 @@ static void load_config(void) {
     return;
   }
 
-  snprintf(path, sizeof(path), "%s/.config/twm/config", home);
+  snprintf(path, sizeof(path), "%s/.config/txwm/config", home);
 
   FILE *fp = fopen(path, "r");
   if (!fp) {
@@ -2607,7 +2607,7 @@ void die(const char *errstr, ...) {
   va_end(ap);
 
   fprintf(stderr, "%s", buf);
-  notify("critical", "twm Fatal Error", buf);  
+  notify("critical", "txwm Fatal Error", buf);  
 
   exit(EXIT_FAILURE); 
 }
