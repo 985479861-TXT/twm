@@ -37,7 +37,7 @@
 #endif
 
 // WM-NAME so it could be changes later
-#define WM_NAME "twm"
+#define WM_NAME "txwm"
 
 //------------------------------------
 
